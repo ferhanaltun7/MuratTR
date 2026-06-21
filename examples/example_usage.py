@@ -1,16 +1,19 @@
 """
 TJKScraper'ın temel kullanım örneği.
 
-Bu dosya, gerçek bir sayfaya özel veri çekmek için DEĞİL; sınıfın genel API'sinin
-nasıl çağrılacağını göstermek için hazırlanmıştır. Sayfaya özel `selector_map` /
-`row_selector` / `custom_parser` değerleri, projenin bir sonraki adımında
-belirlenecek spesifik TJK sayfalarına göre doldurulacaktır.
+İki senaryo gösterilir:
+  1) Genel API: ham bir sayfayı çekip `parse_data` ile düzenli veriye dönüştürmek
+     (sayfaya özel `selector_map` / `row_selector` / `custom_parser` projeye göre
+     bir sonraki adımda doldurulacaktır).
+  2) Günlük yarış programı: `get_daily_hippodromes` ve `get_daily_program` ile
+     TJK'nın JSON veri servisinden belirli bir tarih/hipodrom için tam koşu programını
+     (koşu + at + jokey + antrenör + sahip bilgileriyle) çekmek.
 """
 
 from tjk_scraper import TJKScraper
 
 
-def main() -> None:
+def example_generic_fetch() -> None:
     with TJKScraper(
         base_url="https://www.tjk.org",
         use_selenium=False,   # JS render gereken sayfalarda True yapılabilir.
@@ -35,5 +38,17 @@ def main() -> None:
         print(df)
 
 
+def example_daily_program() -> None:
+    with TJKScraper(min_delay=1.0, max_delay=2.0) as scraper:
+        # 1) Belirli bir tarihte yarış koşulan hipodromları listele.
+        hippodromes = scraper.get_daily_hippodromes(date="29/06/2025")
+        print(hippodromes)
+
+        # 2) Seçilen hipodromun (örn. İstanbul/Veliefendi) tam koşu programını çek.
+        df = scraper.get_daily_program(date="29/06/2025", hipodrom_key="ISTANBUL")
+        print(df.head())
+
+
 if __name__ == "__main__":
-    main()
+    example_generic_fetch()
+    example_daily_program()

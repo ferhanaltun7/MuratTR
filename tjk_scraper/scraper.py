@@ -5,13 +5,19 @@ Bu modül, projenin temel taşı olan `TJKScraper` sınıfını içerir. Sınıf
 sayfalarını `requests` ile, JavaScript ile render edilen veya XHR/API tabanlı dinamik
 içerikleri ise gerektiğinde `Selenium` ile çekebilecek şekilde tasarlanmıştır.
 
+Günlük yarış programı için TJK'nın kimlik doğrulama gerektirmeyen, JS render'a ihtiyaç
+duymayan JSON veri servisi (`ebayi.tjk.org`) kullanılır: `get_daily_hippodromes` ile bir
+tarihte yarış koşulan hipodromlar listelenir, `get_daily_program` ile seçilen hipodromun
+tam koşu/at/jokey/antrenör/sahip verisi tek seferde, düzleştirilmiş şekilde çekilir.
+
 Bir sonraki adımda, bu sınıf miras alınarak (inheritance) veya `parse_data` fonksiyonuna
-sayfaya özel ayrıştırma (parsing) mantığı enjekte edilerek; yarış programları, geçmiş
-sonuçlar, at/jokey istatistikleri gibi spesifik veri kaynakları için kullanılacaktır.
+sayfaya özel ayrıştırma (parsing) mantığı enjekte edilerek; geçmiş sonuçlar, at/jokey
+istatistikleri gibi diğer spesifik veri kaynakları için de kullanılacaktır.
 """
 
 from __future__ import annotations
 
+import datetime as dt
 import json
 import logging
 import random
@@ -45,6 +51,13 @@ DEFAULT_USER_AGENTS: List[str] = [
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 "
     "(KHTML, like Gecko) Version/17.4 Safari/605.1.15",
 ]
+
+# TJK'nın yarış programı sayfasının arkasında, kimlik doğrulama gerektirmeyen ve
+# JS render'a ihtiyaç duymayan düz JSON veri servisi. requests ile doğrudan okunabilir.
+DATA_API_BASE_URL = "https://ebayi.tjk.org/s/d"
+
+# get_daily_program / get_daily_hippodromes tarafından kabul edilen tarih girdi formatları.
+_DATE_INPUT_FORMATS = ("%d/%m/%Y", "%Y-%m-%d", "%d.%m.%Y", "%Y%m%d")
 
 
 @dataclass
@@ -450,6 +463,122 @@ class TJKScraper:
     ) -> Union["pd.DataFrame", List[Dict[str, Any]]]:
         if as_dataframe and pd is not None:
             return pd.DataFrame(records)
+        return records
+
+    # ------------------------------------------------------------------ #
+    # Yarış programı (TJK veri API'si)
+    # ------------------------------------------------------------------ #
+
+    @staticmethod
+    def _normalize_date(date: Union[str, dt.date]) -> str:
+        """Çeşitli tarih girdilerini TJK veri API'sinin beklediği YYYYMMDD biçimine çevirir."""
+        if isinstance(date, dt.date):
+            return date.strftime("%Y%m%d")
+
+        date_str = str(date).strip()
+        for date_format in _DATE_INPUT_FORMATS:
+            try:
+                return dt.datetime.strptime(date_str, date_format).strftime("%Y%m%d")
+            except ValueError:
+                continue
+
+        raise ValueError(
+            f"Desteklenmeyen tarih formatı: {date!r}. Beklenen formatlardan biri "
+            "kullanılmalı: 'DD/MM/YYYY', 'YYYY-MM-DD', 'DD.MM.YYYY', 'YYYYMMDD' "
+            "veya bir datetime.date nesnesi."
+        )
+
+    def get_daily_hippodromes(self, date: Union[str, dt.date]) -> List[Dict[str, Any]]:
+        """
+        Belirtilen tarihte yarış koşulan tüm hipodromların listesini döner.
+
+        Her kayıt; `get_daily_program` çağrısında kullanılacak `KEY` değerini ve
+        hipodromun adı (`AD`), yeri (`YER`), yarış günü no'su (`GUN`) gibi alanları
+        içerir. O tarihte yarış olmayan hipodromlarda `GUN` değeri `None` olur.
+
+        Parametreler:
+            date: 'DD/MM/YYYY', 'YYYY-MM-DD', 'DD.MM.YYYY', 'YYYYMMDD' formatlarından
+                biri veya bir `datetime.date` nesnesi.
+        """
+        date_key = self._normalize_date(date)
+        url = f"{DATA_API_BASE_URL}/program/{date_key}/yarislar.json"
+        raw = self.fetch_page_content(url, response_type="json")
+
+        if not raw:
+            return []
+        return raw if isinstance(raw, list) else raw.get("hipodromlar", [])
+
+    def get_daily_program(
+        self,
+        date: Union[str, dt.date],
+        hipodrom_key: str,
+        as_dataframe: bool = True,
+    ) -> Union["pd.DataFrame", List[Dict[str, Any]]]:
+        """
+        Belirtilen tarih ve hipodrom için günün tam yarış programını çeker.
+
+        TJK'nın JS render gerektirmeyen, doğrudan `requests` ile okunabilen veri
+        API'sini kullanır; bu sayede Selenium'a ihtiyaç duymadan koşu programı,
+        her koşudaki atlar, jokeyler, antrenörler ve sahip bilgileri tek seferde alınır.
+        Sonuç, her satırı bir at olacak şekilde (koşu bilgisi + at bilgisi birleşik)
+        düzleştirilir.
+
+        Parametreler:
+            date: 'DD/MM/YYYY', 'YYYY-MM-DD', 'DD.MM.YYYY', 'YYYYMMDD' formatlarından
+                biri veya bir `datetime.date` nesnesi.
+            hipodrom_key: `get_daily_hippodromes` ile alınan `KEY` değeri
+                (örn. "ISTANBUL", "ADANA").
+            as_dataframe: True ise pandas DataFrame, False ise list[dict] döner.
+
+        Dönüş:
+            Her satırın bir atı temsil ettiği, koşu ve at bilgilerinin birleştirildiği
+            kayıtlar. O tarih/hipodrom için veri bulunamazsa boş sonuç döner.
+        """
+        date_key = self._normalize_date(date)
+        url = f"{DATA_API_BASE_URL}/program/{date_key}/full/{hipodrom_key.upper()}.json"
+        raw = self.fetch_page_content(url, response_type="json")
+
+        records = (
+            self._parse_daily_program(raw, date_key, hipodrom_key.upper()) if raw else []
+        )
+        return self._wrap_result(records, as_dataframe)
+
+    @staticmethod
+    def _parse_daily_program(
+        raw: Dict[str, Any], date_key: str, hipodrom_key: str
+    ) -> List[Dict[str, Any]]:
+        """Hipodrom JSON'unu (hava durumu + koşular + atlar) tek seviyeli at satırlarına düzleştirir."""
+        hava = raw.get("hava", {})
+        records: List[Dict[str, Any]] = []
+
+        for kosu in raw.get("kosular", []):
+            ikramiyeler = kosu.get("ikramiyeler") or []
+            for at in kosu.get("atlar", []):
+                records.append(
+                    {
+                        "TARIH": kosu.get("TARIH", date_key),
+                        "HIPODROM": hava.get("HIPODROMADI", hipodrom_key),
+                        "KOSU_NO": kosu.get("NO"),
+                        "SAAT": kosu.get("SAAT"),
+                        "MESAFE": kosu.get("MESAFE"),
+                        "PIST": kosu.get("PISTADI_TR"),
+                        "GRUP": kosu.get("GRUP_TR"),
+                        "OZEL_ADI": kosu.get("OZELADI") or None,
+                        "IKRAMIYE_1": ikramiyeler[0] if ikramiyeler else None,
+                        "AT_NO": at.get("NO"),
+                        "AT_ADI": at.get("ADKUCUK") or at.get("AD"),
+                        "YAS": at.get("YAS"),
+                        "KILO": at.get("KILO"),
+                        "JOKEY": at.get("JOKEYADI"),
+                        "ANTRENOR": at.get("ANTRENORADI"),
+                        "SAHIP": at.get("SAHIPADI"),
+                        "BABA": at.get("BABA"),
+                        "ANNE": at.get("ANNE"),
+                        "AGF_SIRA": at.get("AGFSIRA1"),
+                        "AGF_ORAN": at.get("AGF1"),
+                    }
+                )
+
         return records
 
     # ------------------------------------------------------------------ #
