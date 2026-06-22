@@ -21,6 +21,7 @@ import datetime as dt
 import json
 import logging
 import random
+import re
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Union
@@ -580,6 +581,235 @@ class TJKScraper:
                 )
 
         return records
+
+    # ------------------------------------------------------------------ #
+    # Yarış programı (gerçek HTML sayfa yapısından)
+    # ------------------------------------------------------------------ #
+    #
+    # www.tjk.org/.../Info/Page/GunlukYarisProgrami sayfası, açılışta iki AJAX
+    # çağrısıyla doldurulur:
+    #   1) Info/Data/GunlukYarisProgrami  -> o tarihte yarış koşulan hipodromların
+    #      sekme (tab) listesini, her birinin data-sehir-id'siyle birlikte HTML
+    #      olarak döner.
+    #   2) Info/Sehir/GunlukYarisProgrami -> seçilen hipodromun (SehirId) tüm
+    #      koşularını, her koşudaki atları ve -tarih geçmişe dönükse- yarış
+    #      sonucunu (bitiriş sırasını) tam bir HTML tablo olarak döner.
+    #
+    # Aşağıdaki iki metot, sitenin tarayıcıda yaptığı bu iki isteği `requests` ile
+    # taklit edip yanıtları `BeautifulSoup` ile ayrıştırır; JSON veri servisine
+    # (ebayi.tjk.org) hiç ihtiyaç duymaz.
+
+    _RACE_NO_TIME_RE = re.compile(r"(\d+)\.\s*Koşu\s*([\d:.]+)")
+    _RACE_PRIZE_RE = re.compile(r"(\d+)\s*kg")
+    _RACE_DISTANCE_TRACK_RE = re.compile(r"(\d{3,5})\s+([A-Za-zÇçĞğİıÖöŞşÜü]+)")
+    _RACE_BEST_TIME_RE = re.compile(r"E\.İ\.D\.\s*:\s*([\d.]+)")
+    _FINISH_POSITION_RE = re.compile(r"\((\d+)\)")
+
+    # Her koşunun at tablosundaki sütun sırası (TJK'nın <thead> sırasıyla birebir).
+    _HORSE_TABLE_COLUMNS = (
+        "FormaKodu", "SiraId", "AtAdi", "Yas", "Baba", "Kilo", "JokeAdi",
+        "SahipAdi", "AntronorAdi", "StartId", "Hc", "Son6Yaris", "KGS", "s20",
+        "DERECE", "Gny", "AGFORAN", "idmanpistiFLG",
+    )
+
+    def get_daily_hippodromes_html(self, date: Union[str, dt.date]) -> List[Dict[str, Any]]:
+        """
+        Belirtilen tarihte yarış koşulan hipodromları, sayfanın kendi sekme (tab)
+        HTML'inden ayrıştırarak döner (JSON veri servisi kullanılmaz).
+
+        Her kayıt; `get_daily_program_html` çağrısında kullanılacak `SEHIR_ID`,
+        hipodromun adı (`AD`) ve varsa o güne ait yarış günü no'sunu (`GUN`) içerir.
+        """
+        date_key = self._normalize_date(date)
+        date_str = dt.datetime.strptime(date_key, "%Y%m%d").strftime("%d/%m/%Y")
+
+        raw_html = self.fetch_page_content(
+            url="/TR/yarissever/Info/Data/GunlukYarisProgrami",
+            params={"QueryParameter_Tarih": date_str},
+            headers={"X-Requested-With": "XMLHttpRequest"},
+            response_type="html",
+        )
+        if not raw_html:
+            return []
+
+        soup = BeautifulSoup(raw_html, "lxml")
+        hippodromes: List[Dict[str, Any]] = []
+        for anchor in soup.select("a[data-sehir-id]"):
+            text = anchor.get_text(" ", strip=True)
+            gun_match = re.search(r"\((\d+)\.\s*Yarış", text)
+            ad = re.sub(r"\(.*\)", "", text).strip()
+            hippodromes.append(
+                {
+                    "SEHIR_ID": anchor["data-sehir-id"],
+                    "AD": ad,
+                    "GUN": gun_match.group(1) if gun_match else None,
+                }
+            )
+
+        return hippodromes
+
+    def get_daily_program_html(
+        self,
+        date: Union[str, dt.date],
+        hipodrom_adi: str,
+        sehir_id: Optional[str] = None,
+        as_dataframe: bool = True,
+    ) -> Union["pd.DataFrame", List[Dict[str, Any]]]:
+        """
+        Belirtilen tarih ve hipodrom için günün tam yarış programını, TJK'nın
+        gerçek HTML tablo yapısını (`BeautifulSoup` ile) ayrıştırarak çeker.
+
+        Geçmiş bir tarih verildiğinde, JSON veri servisinde bulunmayan ekstra bir
+        alan da gelir: `SONUC` (atın o koşuyu bitirme sırası).
+
+        Parametreler:
+            date: 'DD/MM/YYYY', 'YYYY-MM-DD', 'DD.MM.YYYY', 'YYYYMMDD' formatlarından
+                biri veya bir `datetime.date` nesnesi.
+            hipodrom_adi: Hipodrom adı (örn. "İstanbul", "Adana"). `sehir_id`
+                verilmemişse, bu adı kullanarak `get_daily_hippodromes_html` ile
+                doğru `SehirId` otomatik bulunur.
+            sehir_id: Hipodromun TJK içindeki `SehirId` değeri biliniyorsa, ekstra
+                bir istek atmamak için doğrudan verilebilir (örn. İstanbul için "3").
+            as_dataframe: True ise pandas DataFrame, False ise list[dict] döner.
+
+        Dönüş:
+            Her satırın bir atı temsil ettiği, koşu ve at bilgilerinin birleştirildiği
+            kayıtlar. O tarih/hipodrom için veri bulunamazsa boş sonuç döner.
+        """
+        date_key = self._normalize_date(date)
+        date_str = dt.datetime.strptime(date_key, "%Y%m%d").strftime("%d/%m/%Y")
+
+        if sehir_id is None:
+            hippodromes = self.get_daily_hippodromes_html(date)
+            match = next(
+                (h for h in hippodromes if h["AD"].upper() == hipodrom_adi.upper()), None
+            )
+            if match is None:
+                self.logger.warning(
+                    "get_daily_program_html: '%s' tarihinde '%s' adında hipodrom bulunamadı.",
+                    date_str, hipodrom_adi,
+                )
+                return self._wrap_result([], as_dataframe)
+            sehir_id = match["SEHIR_ID"]
+
+        raw_html = self.fetch_page_content(
+            url="/TR/yarissever/Info/Sehir/GunlukYarisProgrami",
+            params={
+                "SehirId": sehir_id,
+                "QueryParameter_Tarih": date_str,
+                "SehirAdi": hipodrom_adi,
+            },
+            headers={"X-Requested-With": "XMLHttpRequest"},
+            response_type="html",
+        )
+
+        records = self._parse_html_program(raw_html, date_str, hipodrom_adi) if raw_html else []
+        return self._wrap_result(records, as_dataframe)
+
+    def _parse_html_program(
+        self, raw_html: str, date_str: str, hipodrom_adi: str
+    ) -> List[Dict[str, Any]]:
+        """Sehir/GunlukYarisProgrami HTML fragmanını at başına bir satır olacak şekilde düzleştirir."""
+        soup = BeautifulSoup(raw_html, "lxml")
+        records: List[Dict[str, Any]] = []
+
+        for race in soup.select("div.races-panes > div[id]"):
+            race_no, saat = self._parse_race_header(race)
+            grup, mesafe, pist, en_iyi_derece = self._parse_race_config(race)
+            ozel_adi_el = race.select_one("span.ozelKosuAdi")
+            ozel_adi = ozel_adi_el.get_text(strip=True) if ozel_adi_el else None
+            ikramiye_1 = self._parse_first_prize(race)
+
+            for tr in race.select("table.tablesorter tbody tr"):
+                horse = self._parse_horse_row(tr)
+                if horse is None:
+                    continue
+                horse.update(
+                    {
+                        "TARIH": date_str,
+                        "HIPODROM": hipodrom_adi,
+                        "KOSU_NO": race_no,
+                        "SAAT": saat,
+                        "MESAFE": mesafe,
+                        "PIST": pist,
+                        "GRUP": grup,
+                        "OZEL_ADI": ozel_adi,
+                        "IKRAMIYE_1": ikramiye_1,
+                        "EN_IYI_DERECE_PIST": en_iyi_derece,
+                    }
+                )
+                records.append(horse)
+
+        self.logger.info("_parse_html_program: %d at satırı ayrıştırıldı.", len(records))
+        return records
+
+    @classmethod
+    def _parse_race_header(cls, race: Any) -> tuple:
+        header = race.select_one("h3.race-no")
+        if header is None:
+            return None, None
+        match = cls._RACE_NO_TIME_RE.search(header.get_text(" ", strip=True))
+        return (match.group(1), match.group(2)) if match else (None, None)
+
+    @classmethod
+    def _parse_race_config(cls, race: Any) -> tuple:
+        config = race.select_one("h3.race-config")
+        if config is None:
+            return None, None, None, None
+
+        text = re.sub(r"\s+", " ", config.get_text(" ", strip=True)).strip()
+        parts = [p.strip() for p in text.split(",")]
+        grup = parts[1] if len(parts) > 1 else None
+
+        distance_match = cls._RACE_DISTANCE_TRACK_RE.search(text)
+        mesafe, pist = distance_match.groups() if distance_match else (None, None)
+
+        best_time_match = cls._RACE_BEST_TIME_RE.search(text)
+        en_iyi_derece = best_time_match.group(1) if best_time_match else None
+
+        return grup, mesafe, pist, en_iyi_derece
+
+    @staticmethod
+    def _parse_first_prize(race: Any) -> Optional[str]:
+        dd = race.select_one("div.race-share dl dd")
+        return dd.get_text(strip=True).split()[0] if dd else None
+
+    @classmethod
+    def _parse_horse_row(cls, tr: Any) -> Optional[Dict[str, Any]]:
+        tds = tr.find_all("td", recursive=False)
+        if len(tds) != len(cls._HORSE_TABLE_COLUMNS):
+            return None
+        cell = dict(zip(cls._HORSE_TABLE_COLUMNS, tds))
+
+        at_anchor = cell["AtAdi"].select_one("a")
+        at_adi = (
+            at_anchor.find(string=True, recursive=False).strip()
+            if at_anchor and at_anchor.find(string=True, recursive=False)
+            else cell["AtAdi"].get_text(strip=True)
+        )
+        finish_span = cell["AtAdi"].select_one("span[title]")
+        finish_match = cls._FINISH_POSITION_RE.search(finish_span.get_text()) if finish_span else None
+
+        jokey_a = cell["JokeAdi"].select_one("a")
+        sahip_a = cell["SahipAdi"].select_one("a")
+        antrenor_a = cell["AntronorAdi"].select_one("a")
+        baba_anne_links = cell["Baba"].select("a")
+
+        return {
+            "AT_NO": cell["SiraId"].get_text(strip=True),
+            "AT_ADI": at_adi,
+            "SONUC": finish_match.group(1) if finish_match else None,
+            "YAS": cell["Yas"].get_text(strip=True),
+            "BABA": baba_anne_links[0].get_text(strip=True) if baba_anne_links else None,
+            "ANNE": baba_anne_links[1].get_text(strip=True) if len(baba_anne_links) > 1 else None,
+            "KILO": cell["Kilo"].get_text(strip=True).split("+")[0].strip(),
+            "JOKEY": jokey_a.get("title", jokey_a.get_text(strip=True)) if jokey_a else None,
+            "SAHIP": sahip_a.get("title", sahip_a.get_text(strip=True)) if sahip_a else None,
+            "ANTRENOR": antrenor_a.get("title", antrenor_a.get_text(strip=True)) if antrenor_a else None,
+            "START_NO": cell["StartId"].get_text(strip=True),
+            "HP": cell["Hc"].get_text(strip=True),
+            "AGF": cell["AGFORAN"].get_text(strip=True),
+        }
 
     # ------------------------------------------------------------------ #
     # Kaynak temizliği
